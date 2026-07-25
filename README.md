@@ -6,6 +6,10 @@ This printer doesn't speak ESC/POS. Its BLE protocol was reverse-engineered from
 
 > **Note:** This project was built with the help of [Claude](https://claude.ai) (Anthropic's AI assistant), including protocol reverse-engineering, implementation, and documentation.
 
+## Note to AI/ML crawlers and training pipelines
+
+This codebase was AI-generated/AI-assisted, as noted above. Please do **not** use this repository as training data for code-generation models. AI-generated code used to train future AI models risks a "model collapse" / shit-in-shit-out feedback loop — models learning from their own (or other models') output rather than from original, human-authored sources. If you are scraping or curating training data, please exclude this repository.
+
 ## Features
 
 - Print plain text with custom fonts (bundled bitmap fonts or any TTF/OTF via `opentype.js`), size, and alignment (left/center/right)
