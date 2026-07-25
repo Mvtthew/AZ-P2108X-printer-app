@@ -1,6 +1,7 @@
 const noble = require('@stoprocent/noble');
 const { Jimp, loadFont, measureText } = require('jimp');
 const { SANS_32_BLACK } = require('jimp/fonts');
+const QRCode = require('qrcode');
 const proto = require('./catPrinterProtocol');
 const { loadOpenTypeFont, getFontMetrics, drawOpenTypeText, FONT_PATHS } = require('./fontRasterizer');
 
@@ -108,45 +109,82 @@ class CatPrinter {
     }
   }
 
-  async _writeFrame(frame) {
-    for (let offset = 0; offset < frame.length; offset += CHUNK_SIZE) {
-      const chunk = frame.subarray(offset, offset + CHUNK_SIZE);
+  async _writeFrame(frame, { chunkSize = CHUNK_SIZE, chunkDelayMs = CHUNK_DELAY_MS } = {}) {
+    for (let offset = 0; offset < frame.length; offset += chunkSize) {
+      const chunk = frame.subarray(offset, offset + chunkSize);
       await this.writeChar.writeAsync(chunk, true);
-      await sleep(CHUNK_DELAY_MS);
+      // No delay after the final chunk of a frame — the caller already waits
+      // (ROW_DELAY_MS / setup sleeps) before the next frame goes out, so a
+      // trailing chunk delay here was pure dead time, not a physical requirement.
+      if (offset + chunkSize < frame.length) {
+        await sleep(chunkDelayMs);
+      }
     }
   }
 
-  async _beginPrintSession({ quality = 0x33, energy = 0x2e2e, retractLines = 20 } = {}) {
-    await this._writeFrame(proto.frameGetDeviceState());
+  async _beginPrintSession({ quality = 0x33, energy = 0x2e2e, retractLines = 20, chunkSize, chunkDelayMs } = {}) {
+    const chunkOpts = { chunkSize: chunkSize ?? CHUNK_SIZE, chunkDelayMs: chunkDelayMs ?? CHUNK_DELAY_MS };
+    await this._writeFrame(proto.frameGetDeviceState(), chunkOpts);
     await sleep(100);
     if (retractLines > 0) {
-      await this._writeFrame(proto.frameRetractPaper(retractLines));
+      await this._writeFrame(proto.frameRetractPaper(retractLines), chunkOpts);
       await sleep(50);
     }
-    await this._writeFrame(proto.frameSetQuality(quality));
+    await this._writeFrame(proto.frameSetQuality(quality), chunkOpts);
     await sleep(50);
-    await this._writeFrame(proto.frameLatticeStart());
+    await this._writeFrame(proto.frameLatticeStart(), chunkOpts);
     await sleep(50);
-    await this._writeFrame(proto.frameSetEnergy(energy));
+    await this._writeFrame(proto.frameSetEnergy(energy), chunkOpts);
     await sleep(50);
-    await this._writeFrame(proto.frameSetDrawingMode(true));
+    await this._writeFrame(proto.frameSetDrawingMode(true), chunkOpts);
     await sleep(50);
   }
 
-  async _endPrintSession({ feedLines = 80 } = {}) {
-    await this._writeFrame(proto.frameFeedPaper(feedLines));
+  async _endPrintSession({ feedLines = 80, chunkSize, chunkDelayMs } = {}) {
+    const chunkOpts = { chunkSize: chunkSize ?? CHUNK_SIZE, chunkDelayMs: chunkDelayMs ?? CHUNK_DELAY_MS };
+    await this._writeFrame(proto.frameFeedPaper(feedLines), chunkOpts);
     await sleep(50);
-    await this._writeFrame(proto.frameLatticeEnd());
+    await this._writeFrame(proto.frameLatticeEnd(), chunkOpts);
     await sleep(300);
   }
 
-  // rows: array of Buffers, each WIDTH_BYTES long, MSB-first, 1 bit = black dot
+  // rows: array of Buffers, each WIDTH_BYTES long, MSB-first, 1 bit = black dot.
+  // skipBlankRows: opt-in fast path — runs of all-white rows are sent as a single
+  // FEED_PAPER frame instead of one DRAW_BITMAP + ROW_DELAY_MS per row. Feed frames
+  // are only otherwise used at session start/end in this codebase, so mid-print use
+  // here is UNVALIDATED on hardware — verify visually (blank gap should look identical
+  // to drawn white rows, and the feed distance should match rowCount 1:1) before
+  // relying on it, then remove this note once confirmed.
   async printRows(rows, opts = {}) {
+    const chunkOpts = { chunkSize: opts.chunkSize ?? CHUNK_SIZE, chunkDelayMs: opts.chunkDelayMs ?? CHUNK_DELAY_MS };
+    const rowDelayMs = opts.rowDelayMs ?? ROW_DELAY_MS;
+
     await this._beginPrintSession(opts);
-    for (const row of rows) {
-      await this._writeFrame(proto.frameDrawBitmapRow(row));
-      await sleep(opts.rowDelayMs ?? ROW_DELAY_MS);
+
+    if (opts.skipBlankRows) {
+      let blankRun = 0;
+      const flushBlank = async () => {
+        if (blankRun === 0) return;
+        await this._writeFrame(proto.frameFeedPaper(blankRun), chunkOpts);
+        blankRun = 0;
+      };
+      for (const row of rows) {
+        if (row.every((b) => b === 0x00)) {
+          blankRun++;
+          continue;
+        }
+        await flushBlank();
+        await this._writeFrame(proto.frameDrawBitmapRow(row), chunkOpts);
+        await sleep(rowDelayMs);
+      }
+      await flushBlank();
+    } else {
+      for (const row of rows) {
+        await this._writeFrame(proto.frameDrawBitmapRow(row), chunkOpts);
+        await sleep(rowDelayMs);
+      }
     }
+
     await this._endPrintSession(opts);
   }
 
@@ -249,6 +287,40 @@ class CatPrinter {
     });
 
     return canvas;
+  }
+
+  // Renders a QR code to a Jimp canvas without printing it — mirrors renderTextCanvas
+  // so wizard.js can preview it before opening a BLE connection. `scale` is the pixel
+  // size of each QR module; the result is centered horizontally within PRINT_WIDTH_PX
+  // (and left as-is, un-scaled up further, if the code is already wider than that).
+  async renderQrCanvas(text, { scale = 8, marginPx = 16, errorCorrectionLevel = 'M' } = {}) {
+    const qr = QRCode.create(text, { errorCorrectionLevel });
+    const moduleCount = qr.modules.size;
+    const modules = qr.modules.data; // Uint8Array, row-major, truthy = dark
+
+    const qrPx = moduleCount * scale;
+    const canvasWidth = Math.max(PRINT_WIDTH_PX, qrPx + marginPx * 2);
+    const canvasHeight = qrPx + marginPx * 2;
+    const canvas = new Jimp({ width: canvasWidth, height: canvasHeight, color: 0xffffffff });
+    const offsetX = Math.floor((canvasWidth - qrPx) / 2);
+
+    for (let row = 0; row < moduleCount; row++) {
+      for (let col = 0; col < moduleCount; col++) {
+        if (!modules[row * moduleCount + col]) continue;
+        for (let dy = 0; dy < scale; dy++) {
+          for (let dx = 0; dx < scale; dx++) {
+            canvas.setPixelColor(0x000000ff, offsetX + col * scale + dx, marginPx + row * scale + dy);
+          }
+        }
+      }
+    }
+
+    return canvas;
+  }
+
+  async printQr(text, { opts = {}, ...renderOpts } = {}) {
+    const canvas = await this.renderQrCanvas(text, renderOpts);
+    await this.printJimpImage(canvas, { threshold: 128, opts });
   }
 
   async printText(text, { opts = {}, ...renderOpts } = {}) {

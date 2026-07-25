@@ -7,12 +7,28 @@ const { renderPreview } = require('./terminalPreview');
 
 const DEVICE_ID = '8eb6f316d59441b8d5fa95d65a957ce9';
 
+// Bumps heating energy above the printer's default (0x2e2e) for a darker, higher-contrast
+// print — validated on hardware 2026-07-25, no scorching/paper damage observed.
+const DARK_ENERGY = 0x4000;
+
 function isCancel(v) {
   if (p.isCancel(v)) {
     p.cancel('Cancelled.');
     process.exit(0);
   }
   return v;
+}
+
+// Dragging a file onto the terminal window pastes its path as text (that's the terminal's
+// own drag-and-drop handling, not something this app implements) — macOS Terminal/iTerm paste
+// it backslash-escaped (e.g. `/a/My\ Photo.png`), sometimes wrapped in quotes. Plain paths
+// (typed or already-quoted-free drops) pass through unchanged.
+function parseDroppedPath(raw) {
+  let v = raw.trim();
+  if (v.length >= 2 && ((v[0] === '"' && v[v.length - 1] === '"') || (v[0] === "'" && v[v.length - 1] === "'"))) {
+    v = v.slice(1, -1);
+  }
+  return v.replace(/\\(.)/g, '$1');
 }
 
 async function connect() {
@@ -70,9 +86,10 @@ async function textFlow() {
     await p.select({
       message: 'Font',
       options: [
-        { value: 'sans', label: 'Sans (bitmap, fast, fixed sizes)' },
         { value: 'spacemono', label: 'Space Mono (TTF, any size)' },
+        { value: 'sans', label: 'Sans (bitmap, fast, fixed sizes)' },
       ],
+      initialValue: 'spacemono',
     })
   );
 
@@ -88,7 +105,7 @@ async function textFlow() {
     );
   } else {
     const raw = isCancel(
-      await p.text({ message: 'Size (px)', placeholder: '24', initialValue: '24' })
+      await p.text({ message: 'Size (px)', placeholder: '40', initialValue: '40' })
     );
     fontSize = Number(raw);
   }
@@ -105,6 +122,20 @@ async function textFlow() {
     })
   );
 
+  const fast = isCancel(
+    await p.confirm({
+      message: 'Fast mode? (skips blank rows — speeds up printing, unvalidated on hardware)',
+      initialValue: true,
+    })
+  );
+
+  const dark = isCancel(
+    await p.confirm({
+      message: 'Darker print? (raises heating energy for higher contrast)',
+      initialValue: true,
+    })
+  );
+
   await confirmAndPrint({
     label: text.length > 40 ? text.slice(0, 40) + '…' : text,
     buildCanvas: async () => {
@@ -113,22 +144,43 @@ async function textFlow() {
       return printer.renderTextCanvas(text, { fontFamily, fontSize, align });
     },
     print: async (printer, canvas) => {
-      await printer.printJimpImage(canvas, { threshold: 128 });
+      await printer.printJimpImage(canvas, {
+        threshold: 128,
+        opts: { skipBlankRows: fast, ...(dark ? { energy: DARK_ENERGY } : {}) },
+      });
     },
   });
 }
 
 async function imageFlow() {
-  const filePath = isCancel(
-    await p.text({
-      message: 'Path to image file',
-      placeholder: './photo.png',
-      validate: (v) => (!v ? 'Path cannot be empty' : undefined),
-    })
+  const filePath = parseDroppedPath(
+    isCancel(
+      await p.text({
+        message: 'Path to image file (or drag a file into this window)',
+        placeholder: './photo.png',
+        validate: (v) => (!v ? 'Path cannot be empty' : undefined),
+      })
+    )
   );
 
   const dither = isCancel(
     await p.confirm({ message: 'Use dithering? (better for photos)', initialValue: true })
+  );
+
+  const fast = isCancel(
+    await p.confirm({
+      message: dither
+        ? 'Fast mode? (skips blank rows — dithering fills most rows with noise, so this will barely help)'
+        : 'Fast mode? (skips blank rows — speeds up printing, unvalidated on hardware)',
+      initialValue: true,
+    })
+  );
+
+  const dark = isCancel(
+    await p.confirm({
+      message: 'Darker print? (raises heating energy for higher contrast)',
+      initialValue: true,
+    })
   );
 
   const resolved = path.resolve(process.cwd(), filePath);
@@ -137,7 +189,51 @@ async function imageFlow() {
     label: path.basename(resolved),
     buildCanvas: async () => Jimp.read(resolved),
     print: async (printer, canvas) => {
-      await printer.printJimpImage(canvas, { dither });
+      await printer.printJimpImage(canvas, {
+        dither,
+        opts: { skipBlankRows: fast, ...(dark ? { energy: DARK_ENERGY } : {}) },
+      });
+    },
+  });
+}
+
+async function qrFlow() {
+  const text = isCancel(
+    await p.text({
+      message: 'Text or URL to encode',
+      placeholder: 'https://example.com',
+      validate: (v) => (!v ? 'Text cannot be empty' : undefined),
+    })
+  );
+
+  const scaleRaw = isCancel(
+    await p.text({ message: 'Module size (px per QR square)', initialValue: '8', placeholder: '8' })
+  );
+  const scale = Number(scaleRaw);
+  if (!Number.isFinite(scale) || scale <= 0) {
+    p.log.error('Invalid module size.');
+    return;
+  }
+
+  const dark = isCancel(
+    await p.confirm({
+      message: 'Darker print? (raises heating energy for higher contrast)',
+      initialValue: true,
+    })
+  );
+
+  await confirmAndPrint({
+    label: text.length > 40 ? text.slice(0, 40) + '…' : text,
+    buildCanvas: async () => {
+      // Rendering the QR code doesn't need a live BLE connection.
+      const printer = new CatPrinter({ deviceId: DEVICE_ID });
+      return printer.renderQrCanvas(text, { scale });
+    },
+    print: async (printer, canvas) => {
+      await printer.printJimpImage(canvas, {
+        threshold: 128,
+        opts: dark ? { energy: DARK_ENERGY } : {},
+      });
     },
   });
 }
@@ -180,6 +276,7 @@ async function main() {
         options: [
           { value: 'text', label: 'Print text', hint: 'type a message and print it' },
           { value: 'image', label: 'Print image', hint: 'from a local file' },
+          { value: 'qr', label: 'Print QR code', hint: 'encode text or a URL' },
           { value: 'feed', label: 'Feed paper', hint: 'no printing' },
           { value: 'exit', label: 'Exit' },
         ],
@@ -189,6 +286,7 @@ async function main() {
     try {
       if (action === 'text') await textFlow();
       else if (action === 'image') await imageFlow();
+      else if (action === 'qr') await qrFlow();
       else if (action === 'feed') await feedFlow();
       else break;
     } catch (err) {
