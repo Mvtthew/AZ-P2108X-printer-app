@@ -1,0 +1,27 @@
+{
+  "name": "printer-app",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "wizard": "node wizard.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@clack/prompts": "^1.7.0",
+    "@stoprocent/noble": "^2.5.9",
+    "chalk": "^4.1.2",
+    "jimp": "^1.6.1",
+    "opentype.js": "^2.0.0"
+  },
+  "allowScripts": {
+    "usb@2.18.0": true,
+    "@serialport/bindings-cpp@12.0.1": true,
+    "@stoprocent/bluetooth-hci-socket@2.2.6": true,
+    "@stoprocent/noble@2.5.9": true
+  }
+}
