@@ -19,6 +19,54 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Breaks a single word into character chunks that each fit within availableWidth —
+// used when a word alone is too wide to fit on a line (e.g. long URLs, no spaces).
+function breakLongWord(word, measureFn, availableWidth) {
+  const chunks = [];
+  let current = '';
+  for (const ch of word) {
+    const candidate = current + ch;
+    if (current !== '' && measureFn(candidate) > availableWidth) {
+      chunks.push(current);
+      current = ch;
+    } else {
+      current = candidate;
+    }
+  }
+  if (current !== '') chunks.push(current);
+  return chunks;
+}
+
+// Word-wraps a single line of text to fit within availableWidth, breaking words that
+// are themselves too long to fit on a line. measureFn(text) returns pixel width.
+function wrapLine(line, measureFn, availableWidth) {
+  if (line === '') return [''];
+  const words = line.split(' ');
+  const outLines = [];
+  let current = '';
+
+  for (const word of words) {
+    const attempt = current ? `${current} ${word}` : word;
+    if (measureFn(attempt) <= availableWidth) {
+      current = attempt;
+      continue;
+    }
+    if (current) {
+      outLines.push(current);
+      current = '';
+    }
+    if (measureFn(word) <= availableWidth) {
+      current = word;
+    } else {
+      const chunks = breakLongWord(word, measureFn, availableWidth);
+      outLines.push(...chunks.slice(0, -1));
+      current = chunks[chunks.length - 1] || '';
+    }
+  }
+  if (current) outLines.push(current);
+  return outLines;
+}
+
 const MIRROR_TABLE = (() => {
   const table = new Uint8Array(256);
   for (let i = 0; i < 256; i++) {
@@ -229,8 +277,8 @@ class CatPrinter {
 
   // Renders text to a Jimp canvas without printing it — shared by printText()
   // and by CLI preview (wizard.js) so the preview matches the real print pixel-for-pixel.
-  async renderTextCanvas(text, { fontSize = 32, marginPx = 2, lineSpacing = 4, fontFamily = 'sans', align = 'left' } = {}) {
-    const lines = text.split('\n');
+  async renderTextCanvas(text, { fontSize = 32, marginPx = 2, lineSpacing = 0, fontFamily = 'sans', align = 'left' } = {}) {
+    const rawLines = text.split('\n');
     const availableWidth = PRINT_WIDTH_PX - marginPx * 2;
 
     const lineX = (lineWidth) => {
@@ -253,13 +301,15 @@ class CatPrinter {
       const fontsModule = require('jimp/fonts');
       const fontName = fontMap[fontSize] || 'SANS_32_BLACK';
       const font = await loadFont(fontsModule[fontName]);
+      const measureFn = (s) => measureText(font, s);
+      const lines = rawLines.flatMap((line) => wrapLine(line, measureFn, availableWidth));
 
       const lineHeight = fontSize + lineSpacing;
       const canvasHeight = lines.length * lineHeight + marginPx * 2;
       const canvas = new Jimp({ width: PRINT_WIDTH_PX, height: canvasHeight, color: 0xffffffff });
 
       lines.forEach((line, i) => {
-        const lineWidth = measureText(font, line);
+        const lineWidth = measureFn(line);
         canvas.print({
           font,
           x: lineX(lineWidth),
@@ -276,12 +326,14 @@ class CatPrinter {
     // bitmap fonts, so arbitrary pixel sizes work.
     const font = await loadOpenTypeFont(fontFamily);
     const metrics = getFontMetrics(font, fontSize);
+    const measureFn = (s) => font.getAdvanceWidth(s, fontSize);
+    const lines = rawLines.flatMap((line) => wrapLine(line, measureFn, availableWidth));
     const lineHeight = metrics.lineHeight + lineSpacing;
     const canvasHeight = Math.ceil(lines.length * lineHeight + marginPx * 2);
     const canvas = new Jimp({ width: PRINT_WIDTH_PX, height: canvasHeight, color: 0xffffffff });
 
     lines.forEach((line, i) => {
-      const lineWidth = font.getAdvanceWidth(line, fontSize);
+      const lineWidth = measureFn(line);
       const baselineY = marginPx + i * lineHeight + metrics.ascender;
       drawOpenTypeText(canvas, font, line, lineX(lineWidth), baselineY, fontSize);
     });
